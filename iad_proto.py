@@ -13,9 +13,15 @@ import httpx
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 
-# ============================================================
-#  Primary Static Account (JWT mode) — আপনার দেওয়া গেস্ট আইডি
-# ============================================================
+# Registered Guest Account Credentials for JWT API Extraction
+GUEST_ACCOUNT_CONFIG = {
+    "guest_account_info": {
+        "com.garena.msdk.guest_uid": "8447357194",
+        "com.garena.msdk.guest_password": "4EAD27E60BB6E5D6C4936D6F21534C4A751919338108975D69B7F71790FF382D"
+    }
+}
+
+# Full account configuration (added, not used by default logic)
 FF_ACCOUNT_CONFIG = {
     "uid": "8447357194",
     "name": "",
@@ -28,14 +34,6 @@ FF_ACCOUNT_CONFIG = {
         "3QcHNhnjPOP5EdVGzuTUytuLVlU9sKeZOxYYKSMPYF4"
     ),
     "region": "BD",
-}
-
-# Fallback Guest Account Credentials (JWT API)
-GUEST_ACCOUNT_CONFIG = {
-    "guest_account_info": {
-        "com.garena.msdk.guest_uid": "8581483001",
-        "com.garena.msdk.guest_password": "FR9LBMB6BNC75P627W1NR44L1YSCLUAZMKIAEGG4BEAN9M2F76SPPJFB66MZR1CV"
-    }
 }
 
 JWT_API_URL = "https://ff-jwt-token-api-ob56.vercel.app/jwt"
@@ -242,27 +240,6 @@ class VercelFFInfoService:
         self._cached_jwt = ""
         self._cached_jwt_ts = 0.0
 
-    # ---------------------------------------------------------
-    #  JWT payload helpers
-    # ---------------------------------------------------------
-    @staticmethod
-    def _decode_jwt_payload(jwt: str) -> Optional[Dict[str, Any]]:
-        try:
-            parts = jwt.split(".")
-            if len(parts) != 3:
-                return None
-            seg = parts[1] + "=" * (-len(parts[1]) % 4)
-            return json.loads(base64.urlsafe_b64decode(seg))
-        except Exception:
-            return None
-
-    def _is_jwt_expired(self, jwt: str, buffer_sec: int = 60) -> bool:
-        payload = self._decode_jwt_payload(jwt)
-        if not payload:
-            return True
-        exp = payload.get("exp", 0)
-        return time.time() >= (exp - buffer_sec)
-
     def _parse_proto_deep(self, data: bytes) -> Dict[int, Any]:
         fields: Dict[int, Any] = {}
         cursor = 0
@@ -434,39 +411,17 @@ class VercelFFInfoService:
         _, jwt_token = self._decode_login_packet(r_ml.content)
         return uid, pwd, jwt_token
 
-    # ---------------------------------------------------------
-    #  JWT acquisition (4-tier with your FF_ACCOUNT_CONFIG primary)
-    # ---------------------------------------------------------
     def get_jwt_token(self, force_refresh: bool = False) -> str:
         now = time.time()
         if not force_refresh and self._cached_jwt and (now - self._cached_jwt_ts) < 900:
             return self._cached_jwt
 
-        # 1. Primary: Static JWT from FF_ACCOUNT_CONFIG (your guest ID)
-        static_jwt = FF_ACCOUNT_CONFIG.get("jwt_token", "")
-        if static_jwt and not force_refresh and not self._is_jwt_expired(static_jwt):
-            self._cached_jwt = static_jwt
-            self._cached_jwt_ts = now
-            return static_jwt
+        guest_info = GUEST_ACCOUNT_CONFIG["guest_account_info"]
+        uid = guest_info["com.garena.msdk.guest_uid"]
+        password = guest_info["com.garena.msdk.guest_password"]
 
-        # 2. JWT API with FF_ACCOUNT_CONFIG credentials
+        # 1. Primary: Fetch from external JWT API
         try:
-            uid = FF_ACCOUNT_CONFIG["uid"]
-            password = FF_ACCOUNT_CONFIG["password"]
-            region = FF_ACCOUNT_CONFIG.get("region", "BD")
-            jwt = self.fetch_jwt_from_api(uid, password, region=region)
-            if jwt:
-                self._cached_jwt = jwt
-                self._cached_jwt_ts = now
-                return jwt
-        except Exception:
-            pass
-
-        # 3. Fallback: JWT API with guest credentials
-        try:
-            guest_info = GUEST_ACCOUNT_CONFIG["guest_account_info"]
-            uid = guest_info["com.garena.msdk.guest_uid"]
-            password = guest_info["com.garena.msdk.guest_password"]
             jwt = self.fetch_jwt_from_api(uid, password, region="BD")
             if jwt:
                 self._cached_jwt = jwt
@@ -475,7 +430,7 @@ class VercelFFInfoService:
         except Exception:
             pass
 
-        # 4. Last fallback: register a fresh guest account locally
+        # 2. Fallback: Register a fresh guest account locally
         try:
             fresh_uid, fresh_pwd, jwt = self.create_fresh_guest_jwt()
             if jwt:
@@ -486,8 +441,6 @@ class VercelFFInfoService:
                 return jwt
         except Exception as e:
             raise RuntimeError(f"Failed to generate Free Fire JWT session: {e}")
-
-        raise RuntimeError("All JWT providers failed.")
 
     def lookup_player(self, target_uid: int) -> Dict[str, Any]:
         jwt_token = self.get_jwt_token()
@@ -515,6 +468,7 @@ class VercelFFInfoService:
             raise ValueError(f"Player UID {target_uid} not found or invalid on Free Fire OB56 server.")
 
         if r_brief.status_code in (401, 403) or not r_brief.content:
+            # Token expired -> force refresh via JWT API
             jwt_token = self.get_jwt_token(force_refresh=True)
             hdrs["Authorization"] = f"Bearer {jwt_token}"
             r_brief = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerBriefInfo", headers=hdrs, content=enc_lookup)
@@ -549,9 +503,7 @@ class VercelFFInfoService:
         level = info_1.get(6, 0) or show_1.get(6, 1)
         prime_level = info_1.get(52, 1) or show_1.get(52, 1)
         exp = info_1.get(7, 0) or show_1.get(7, 0)
-
-        # ✅ FIX: field 21 = Likes, field 15 = BR Points
-        likes = info_1.get(21, 0) or show_1.get(21, 0)
+        likes = info_1.get(15, 0) or show_1.get(15, 0)
         bio = show_9.get(9, "") or show_1.get(9, "") or info_2.get(9, "")
 
         created_ts = info_1.get(44, 0) or show_1.get(44, 0)
@@ -568,8 +520,7 @@ class VercelFFInfoService:
         season_id = info_1.get(20, 0) or show_1.get(20, 0)
 
         # 3. Rank
-        # ✅ FIX: field 15 = BR Points, field 21 = Likes
-        br_points = info_1.get(15, 0) or show_1.get(15, 0)
+        br_points = info_1.get(21, 0) or show_1.get(21, 0)
         br_max_rank = info_1.get(36, 0) or show_1.get(36, 0)
         cs_points = info_1.get(14, 0) or show_1.get(14, 0)
         cs_max_rank = info_1.get(30, 0) or show_1.get(30, 0)
