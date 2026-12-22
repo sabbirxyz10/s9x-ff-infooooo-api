@@ -453,7 +453,7 @@ class VercelFFInfoService:
         raise RuntimeError("All JWT providers failed.")
 
     # ---------------------------------------------------------
-    #  Player lookup (unchanged logic, just uses new JWT source)
+    #  Player lookup (FIXED: likes & br_points swapped)
     # ---------------------------------------------------------
     def lookup_player(self, target_uid: int) -> Dict[str, Any]:
         jwt_token = self.get_jwt_token()
@@ -531,7 +531,9 @@ class VercelFFInfoService:
         level = info_1.get(6, 0) or show_1.get(6, 1)
         prime_level = info_1.get(52, 1) or show_1.get(52, 1)
         exp = info_1.get(7, 0) or show_1.get(7, 0)
-        likes = info_1.get(15, 0) or show_1.get(15, 0)
+
+        # ✅ FIXED: field 21 = Likes, field 15 = BR Points
+        likes = info_1.get(21, 0) or show_1.get(21, 0)
         bio = show_9.get(9, "") or show_1.get(9, "") or info_2.get(9, "")
 
         created_ts = info_1.get(44, 0) or show_1.get(44, 0)
@@ -548,7 +550,8 @@ class VercelFFInfoService:
         season_id = info_1.get(20, 0) or show_1.get(20, 0)
 
         # 3. Rank
-        br_points = info_1.get(21, 0) or show_1.get(21, 0)
+        # ✅ FIXED: field 15 = BR Points, field 21 = Likes
+        br_points = info_1.get(15, 0) or show_1.get(15, 0)
         br_max_rank = info_1.get(36, 0) or show_1.get(36, 0)
         cs_points = info_1.get(14, 0) or show_1.get(14, 0)
         cs_max_rank = info_1.get(30, 0) or show_1.get(30, 0)
