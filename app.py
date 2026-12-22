@@ -37,7 +37,7 @@ def get_player_info():
     if not uid_str or not uid_str.isdigit():
         return make_json_response({
             "status": "error",
-            "developer": "riad vai",
+            "developer": "@SABBIR_XYZ10",
             "message": "Valid numerical Free Fire UID is required (?uid=1704140050)"
         }, 400)
 
