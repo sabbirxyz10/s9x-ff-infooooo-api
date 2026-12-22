@@ -14,7 +14,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 
 # ============================================================
-#  Static Free Fire Account (JWT mode) — no guest registration
+#  Primary Static Account (JWT mode) — আপনার দেওয়া গেস্ট আইডি
 # ============================================================
 FF_ACCOUNT_CONFIG = {
     "uid": "8447357194",
@@ -28,6 +28,14 @@ FF_ACCOUNT_CONFIG = {
         "3QcHNhnjPOP5EdVGzuTUytuLVlU9sKeZOxYYKSMPYF4"
     ),
     "region": "BD",
+}
+
+# Fallback Guest Account Credentials (JWT API)
+GUEST_ACCOUNT_CONFIG = {
+    "guest_account_info": {
+        "com.garena.msdk.guest_uid": "8581483001",
+        "com.garena.msdk.guest_password": "FR9LBMB6BNC75P627W1NR44L1YSCLUAZMKIAEGG4BEAN9M2F76SPPJFB66MZR1CV"
+    }
 }
 
 JWT_API_URL = "https://ff-jwt-token-api-ob56.vercel.app/jwt"
@@ -235,11 +243,10 @@ class VercelFFInfoService:
         self._cached_jwt_ts = 0.0
 
     # ---------------------------------------------------------
-    #  JWT helpers
+    #  JWT payload helpers
     # ---------------------------------------------------------
     @staticmethod
     def _decode_jwt_payload(jwt: str) -> Optional[Dict[str, Any]]:
-        """Return decoded payload of a JWT, or None if malformed."""
         try:
             parts = jwt.split(".")
             if len(parts) != 3:
@@ -256,9 +263,6 @@ class VercelFFInfoService:
         exp = payload.get("exp", 0)
         return time.time() >= (exp - buffer_sec)
 
-    # ---------------------------------------------------------
-    #  Proto / packet parsers
-    # ---------------------------------------------------------
     def _parse_proto_deep(self, data: bytes) -> Dict[int, Any]:
         fields: Dict[int, Any] = {}
         cursor = 0
@@ -335,9 +339,6 @@ class VercelFFInfoService:
 
         raise RuntimeError(f"Unrecognized login payload ({len(raw)}B)")
 
-    # ---------------------------------------------------------
-    #  JWT acquisition (3-tier fallback)
-    # ---------------------------------------------------------
     def fetch_jwt_from_api(self, uid: str, password: str, region: str = "BD") -> str:
         params = {"uid": uid, "pass": password, "region": region}
         resp = self.client.get(JWT_API_URL, params=params, timeout=12.0)
@@ -347,14 +348,21 @@ class VercelFFInfoService:
                 return data["jwt_token"]
         raise RuntimeError(f"JWT API returned {resp.status_code}: {resp.text[:100]}")
 
-    def refresh_jwt_via_grant(self) -> str:
-        """
-        Refresh JWT using pre-existing guest account (uid + password).
-        Skips MajorRegister (account already exists) — only does
-        `/oauth/guest/token/grant` → `/MajorLogin`.
-        """
-        uid = FF_ACCOUNT_CONFIG["uid"]
-        pwd = FF_ACCOUNT_CONFIG["password"]
+    def create_fresh_guest_jwt(self) -> Tuple[str, str, str]:
+        pwd = "".join(random.choices(string.ascii_letters + string.digits, k=64))
+        payload_obj = {"app_id": 100067, "client_type": 2, "password": pwd, "source": 2}
+        payload_str = json.dumps(payload_obj, separators=(",", ":"))
+        sig = hmac.new(b"2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3", payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        reg_headers = {
+            "User-Agent": "GarenaMSDK/4.0.44(SM-S918B ;Android 13;en;BD;app 2.127.1 2019118047;)",
+            "Authorization": f"Signature {sig}",
+            "Accept": "application/json",
+            "Content-Type": "application/json; charset=utf-8",
+            "Host": "100067.connect.garena.com",
+        }
+        r_reg = self.client.post("https://100067.connect.garena.com/api/v2/oauth/guest:register", content=payload_str, headers=reg_headers).json()
+        uid = str(r_reg["data"]["uid"])
 
         grant_body = (
             f"uid={uid}&password={pwd}&response_type=token&client_type=2"
@@ -367,14 +375,45 @@ class VercelFFInfoService:
             "X-Real-IP": BD_IP,
             "Content-Type": "application/x-www-form-urlencoded",
         }
-        r_grant = self.client.post(
-            "https://ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant",
-            data=grant_body,
-            headers=grant_headers,
-        ).json()
+        r_grant = self.client.post("https://ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant", data=grant_body, headers=grant_headers).json()
+        at, oid = str(r_grant["access_token"]), str(r_grant["open_id"])
 
-        at = str(r_grant["access_token"])
-        oid = str(r_grant["open_id"])
+        sfx = "".join(time.strftime("%M%S"))
+        nick = f"r4a_{sfx}"[:12]
+
+        ob_oid = oid.encode("utf-8")
+        xorkey = bytes([207, 207, 207, 205, 207, 206, 200, 207] * 4)
+        enc_oid = bytes([ob_oid[i] ^ xorkey[i % 32] for i in range(len(ob_oid))])
+
+        fields = {
+            1: nick, 2: at, 3: oid, 5: 102000007, 6: 4, 7: 1, 13: 1,
+            14: enc_oid, 15: "bn", 16: 2, 20: "1.135.3", 21: 1, 22: GEN_GgreBlob
+        }
+        b_body = b""
+        for k, v in fields.items():
+            if isinstance(v, int):
+                b_body += encode_f_vint(k, v)
+            elif isinstance(v, bytes):
+                b_body += encode_f_bytes(k, v)
+            else:
+                b_body += encode_f_str(k, v)
+
+        payload = self.crypto.encrypt_block(pad(bytes.fromhex(b_body.hex()), AES.block_size))
+        hdr_mr = {
+            "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "Accept": "*/*",
+            "Accept-Encoding": "deflate, gzip",
+            "Authorization": "Bearer",
+            "X-GA": "v1 1",
+            "X-GA-SV": str(int(time.time())),
+            "X-Forwarded-For": BD_IP,
+            "X-Real-IP": BD_IP,
+            "ReleaseVersion": "OB56",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Unity-Version": "2018.4.12f1",
+            "Host": "loginbp.ppmainecoonghj.com"
+        }
+        self.client.post("https://loginbp.ppmainecoonghj.com/MajorRegister", headers=hdr_mr, content=payload)
 
         proto_raw = (
             BinaryFrame.write_str_field(7, "1.135.3")
@@ -387,51 +426,34 @@ class VercelFFInfoService:
             + BinaryFrame.write_str_field(99, "4")
         )
         enc_ml = self.crypto.encrypt_block(proto_raw)
+        ml_hdrs = dict(hdr_mr)
+        ml_hdrs["PlAy_VeR"] = "1.135.3"
+        ml_hdrs["Ob_VeR"] = "OB56"
 
-        ml_hdrs = {
-            "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-            "Accept": "*/*",
-            "Accept-Encoding": "deflate, gzip",
-            "Authorization": "Bearer",
-            "X-GA": "v1 1",
-            "X-GA-SV": str(int(time.time())),
-            "X-Forwarded-For": BD_IP,
-            "X-Real-IP": BD_IP,
-            "ReleaseVersion": "OB56",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "X-Unity-Version": "2018.4.12f1",
-            "PlAy_VeR": "1.135.3",
-            "Ob_VeR": "OB56",
-            "Host": "loginbp.ppmainecoonghj.com",
-        }
-        r_ml = self.client.post(
-            "https://loginbp.ppmainecoonghj.com/MajorLogin",
-            content=enc_ml,
-            headers=ml_hdrs,
-        )
+        r_ml = self.client.post("https://loginbp.ppmainecoonghj.com/MajorLogin", content=enc_ml, headers=ml_hdrs)
         _, jwt_token = self._decode_login_packet(r_ml.content)
-        return jwt_token
+        return uid, pwd, jwt_token
 
+    # ---------------------------------------------------------
+    #  JWT acquisition (4-tier with your FF_ACCOUNT_CONFIG primary)
+    # ---------------------------------------------------------
     def get_jwt_token(self, force_refresh: bool = False) -> str:
         now = time.time()
-
-        # 0. Process-level cache
         if not force_refresh and self._cached_jwt and (now - self._cached_jwt_ts) < 900:
             return self._cached_jwt
 
-        # 1. Static JWT from config (if still valid)
+        # 1. Primary: Static JWT from FF_ACCOUNT_CONFIG (your guest ID)
         static_jwt = FF_ACCOUNT_CONFIG.get("jwt_token", "")
         if static_jwt and not force_refresh and not self._is_jwt_expired(static_jwt):
             self._cached_jwt = static_jwt
             self._cached_jwt_ts = now
             return static_jwt
 
-        uid = FF_ACCOUNT_CONFIG["uid"]
-        password = FF_ACCOUNT_CONFIG["password"]
-        region = FF_ACCOUNT_CONFIG.get("region", "BD")
-
-        # 2. External JWT API
+        # 2. JWT API with FF_ACCOUNT_CONFIG credentials
         try:
+            uid = FF_ACCOUNT_CONFIG["uid"]
+            password = FF_ACCOUNT_CONFIG["password"]
+            region = FF_ACCOUNT_CONFIG.get("region", "BD")
             jwt = self.fetch_jwt_from_api(uid, password, region=region)
             if jwt:
                 self._cached_jwt = jwt
@@ -440,10 +462,25 @@ class VercelFFInfoService:
         except Exception:
             pass
 
-        # 3. Local refresh via grant → MajorLogin
+        # 3. Fallback: JWT API with guest credentials
         try:
-            jwt = self.refresh_jwt_via_grant()
+            guest_info = GUEST_ACCOUNT_CONFIG["guest_account_info"]
+            uid = guest_info["com.garena.msdk.guest_uid"]
+            password = guest_info["com.garena.msdk.guest_password"]
+            jwt = self.fetch_jwt_from_api(uid, password, region="BD")
             if jwt:
+                self._cached_jwt = jwt
+                self._cached_jwt_ts = now
+                return jwt
+        except Exception:
+            pass
+
+        # 4. Last fallback: register a fresh guest account locally
+        try:
+            fresh_uid, fresh_pwd, jwt = self.create_fresh_guest_jwt()
+            if jwt:
+                GUEST_ACCOUNT_CONFIG["guest_account_info"]["com.garena.msdk.guest_uid"] = fresh_uid
+                GUEST_ACCOUNT_CONFIG["guest_account_info"]["com.garena.msdk.guest_password"] = fresh_pwd
                 self._cached_jwt = jwt
                 self._cached_jwt_ts = now
                 return jwt
@@ -452,9 +489,6 @@ class VercelFFInfoService:
 
         raise RuntimeError("All JWT providers failed.")
 
-    # ---------------------------------------------------------
-    #  Player lookup (FIXED: likes & br_points swapped)
-    # ---------------------------------------------------------
     def lookup_player(self, target_uid: int) -> Dict[str, Any]:
         jwt_token = self.get_jwt_token()
         req_pb = encode_varint((1 << 3) | 0) + encode_varint(target_uid)
@@ -475,40 +509,24 @@ class VercelFFInfoService:
             "Host": "clientbp.ppmainecoonghj.com",
         }
 
-        r_brief = self.client.post(
-            "https://clientbp.ppmainecoonghj.com/GetPlayerBriefInfo",
-            headers=hdrs, content=enc_lookup,
-        )
+        r_brief = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerBriefInfo", headers=hdrs, content=enc_lookup)
 
-        if b"BR_ACCOUNT_NOT_FOUND" in r_brief.content or (
-            r_brief.status_code == 400 and b"NOT_FOUND" in r_brief.content
-        ):
+        if b"BR_ACCOUNT_NOT_FOUND" in r_brief.content or (r_brief.status_code == 400 and b"NOT_FOUND" in r_brief.content):
             raise ValueError(f"Player UID {target_uid} not found or invalid on Free Fire OB56 server.")
 
         if r_brief.status_code in (401, 403) or not r_brief.content:
             jwt_token = self.get_jwt_token(force_refresh=True)
             hdrs["Authorization"] = f"Bearer {jwt_token}"
-            r_brief = self.client.post(
-                "https://clientbp.ppmainecoonghj.com/GetPlayerBriefInfo",
-                headers=hdrs, content=enc_lookup,
-            )
+            r_brief = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerBriefInfo", headers=hdrs, content=enc_lookup)
 
-        if b"BR_ACCOUNT_NOT_FOUND" in r_brief.content or (
-            r_brief.status_code == 400 and b"NOT_FOUND" in r_brief.content
-        ):
+        if b"BR_ACCOUNT_NOT_FOUND" in r_brief.content or (r_brief.status_code == 400 and b"NOT_FOUND" in r_brief.content):
             raise ValueError(f"Player UID {target_uid} not found or invalid on Free Fire OB56 server.")
 
         if r_brief.status_code != 200 or not r_brief.content:
             raise ValueError(f"Player UID {target_uid} not found or invalid on Free Fire OB56 server.")
 
-        r_show = self.client.post(
-            "https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow",
-            headers=hdrs, content=enc_lookup,
-        )
-        r_stats = self.client.post(
-            "https://clientbp.ppmainecoonghj.com/GetPlayerStats",
-            headers=hdrs, content=enc_lookup,
-        )
+        r_show = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow", headers=hdrs, content=enc_lookup)
+        r_stats = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerStats", headers=hdrs, content=enc_lookup)
 
         parsed_brief = self._parse_proto_deep(r_brief.content)
         parsed_show = self._parse_proto_deep(r_show.content) if r_show.status_code == 200 else {}
@@ -532,7 +550,7 @@ class VercelFFInfoService:
         prime_level = info_1.get(52, 1) or show_1.get(52, 1)
         exp = info_1.get(7, 0) or show_1.get(7, 0)
 
-        # ✅ FIXED: field 21 = Likes, field 15 = BR Points
+        # ✅ FIX: field 21 = Likes, field 15 = BR Points
         likes = info_1.get(21, 0) or show_1.get(21, 0)
         bio = show_9.get(9, "") or show_1.get(9, "") or info_2.get(9, "")
 
@@ -550,7 +568,7 @@ class VercelFFInfoService:
         season_id = info_1.get(20, 0) or show_1.get(20, 0)
 
         # 3. Rank
-        # ✅ FIXED: field 15 = BR Points, field 21 = Likes
+        # ✅ FIX: field 15 = BR Points, field 21 = Likes
         br_points = info_1.get(15, 0) or show_1.get(15, 0)
         br_max_rank = info_1.get(36, 0) or show_1.get(36, 0)
         cs_points = info_1.get(14, 0) or show_1.get(14, 0)
@@ -633,7 +651,7 @@ class VercelFFInfoService:
 
         return {
             "status": "success",
-            "developer": "@SABBIR_XYZ10",
+            "developer": "riad vai",
             "identity": {
                 "uid": str(target_uid),
                 "name": nickname,
@@ -699,5 +717,5 @@ class VercelFFInfoService:
                 "solo": solo_stats,
                 "duo": duo_stats,
                 "squad": squad_stats,
-            },
+            }
         }
