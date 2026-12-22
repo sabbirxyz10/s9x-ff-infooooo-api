@@ -20,7 +20,7 @@ def root():
     return make_json_response({
         "service": "Free Fire OB56 Player Info API (Vercel Ready)",
         "developer": "@SABBIR_XYZ10",
-        "telegram": "https://t.me/dev_xyz1",
+        "telegram": "https://t.me/TribhujBhai",
         "status": "online",
         "endpoint": "/info?uid={ff_uid}"
     })
